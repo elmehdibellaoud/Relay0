@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/relay0-protocol",
+    "crates/relay0-crypto",
+    "crates/relay0-storage",
+    "crates/relay0-transport",
+    "crates/relay0-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+bytes = "1.9"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+directories = "5.0"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+hex = "0.4"
+hkdf = "0.12"
+iced = { version = "0.13", features = ["tokio", "advanced"] }
+postcard = { version = "1.1", features = ["alloc"] }
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.12", features = ["v4", "serde"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+
+relay0-protocol = { path = "crates/relay0-protocol" }
+relay0-crypto = { path = "crates/relay0-crypto" }
+relay0-storage = { path = "crates/relay0-storage" }
+relay0-transport = { path = "crates/relay0-transport" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

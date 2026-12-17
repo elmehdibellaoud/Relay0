@@ -1,0 +1,23 @@
+[package]
+name = "relay0-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "relay0"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+iced.workspace = true
+relay0-crypto.workspace = true
+relay0-protocol.workspace = true
+relay0-storage.workspace = true
+relay0-transport.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
