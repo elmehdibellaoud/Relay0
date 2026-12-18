@@ -397,6 +397,7 @@ mod tests {
             sender_name: "Alice".into(),
             timestamp_ms: 12345,
             body: big_body.clone(),
+            reply_to: None,
             signature: vec![0u8; 64],
         };
         h_a.broadcast(pkt.clone()).await.unwrap();

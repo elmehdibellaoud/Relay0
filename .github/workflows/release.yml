@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag (e.g. v0.1.0)"
         required: true
-        default: "v0.1.1"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -69,6 +69,7 @@ jobs:
           mkdir -p "${STAGE}"
           cp target/release/relay0 "${STAGE}/"
           cp README.md "${STAGE}/"
+          cp CHANGELOG.md "${STAGE}/"
           chmod +x "${STAGE}/relay0"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
 
@@ -81,6 +82,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\release\relay0.exe" "$stage\"
           Copy-Item "README.md" "$stage\"
+          Copy-Item "CHANGELOG.md" "$stage\"
           Compress-Archive -Path "$stage" -DestinationPath "$stage.zip" -Force
 
       - name: Upload release artifacts
@@ -96,20 +98,33 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Determine release tag
+      - name: Determine release tag and notes
         id: version
         shell: bash
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+            TAG="${{ github.event.inputs.tag }}"
           else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          VER="${TAG#v}"
+          awk -v ver="## [${VER}]" '
+            index($0, ver) == 1 { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release_notes.md
+          if [[ ! -s release_notes.md ]]; then
+            echo "Relay0 ${TAG} release." > release_notes.md
           fi
 
       - name: Create GitHub Release
@@ -117,5 +132,6 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: Relay0 ${{ steps.version.outputs.tag }}
+          body_path: release_notes.md
           generate_release_notes: true
           files: dist/*

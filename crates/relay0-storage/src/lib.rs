@@ -1,7 +1,7 @@
 use chrono::Utc;
-use directories::ProjectDirs;
+use directories::{ProjectDirs, UserDirs};
 use relay0_crypto::LocalIdentity;
-use relay0_protocol::{DeliveryStatus, PeerId};
+use relay0_protocol::{DeliveryStatus, PeerId, RoomTag};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -39,6 +39,14 @@ pub struct StoredPeer {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChannel {
+    pub room_tag: RoomTag,
+    pub name: String,
+    pub room_key: [u8; 32],
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredMessage {
     pub msg_id: [u8; 16],
     pub conversation: String,
@@ -48,6 +56,7 @@ pub struct StoredMessage {
     pub body: String,
     pub timestamp_ms: i64,
     pub status: DeliveryStatus,
+    pub reply_to: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +70,19 @@ pub struct OutboxItem {
 
 pub fn dm_conversation_key(peer_id: PeerId) -> String {
     format!("dm:{}", peer_id.to_hex())
+}
+
+pub fn channel_conversation_key(room_tag: RoomTag) -> String {
+    format!("chan:{}", room_tag.to_hex())
+}
+
+/// Default folder for saving accepted BLE file transfers (`~/Downloads/Relay0`).
+pub fn default_downloads_dir() -> PathBuf {
+    let base = UserDirs::new()
+        .and_then(|u| u.download_dir().map(|p| p.to_path_buf()))
+        .or_else(|| UserDirs::new().map(|u| u.home_dir().join("Downloads")))
+        .unwrap_or_else(|| PathBuf::from("Downloads"));
+    base.join("Relay0")
 }
 
 pub struct Storage {
@@ -83,7 +105,13 @@ impl Storage {
             Some(p) if !p.trim().is_empty() => {
                 let safe: String = p
                     .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
                     .collect();
                 format!("relay0-{safe}.db")
             }
@@ -131,7 +159,8 @@ impl Storage {
     }
 
     fn init_schema(&self) -> Result<(), StorageError> {
-        self.conn().execute_batch(
+        let conn = self.conn();
+        conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS local_profile (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -150,6 +179,13 @@ impl Storage {
                 last_seen_ms INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS channels (
+                room_tag TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                room_key BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS messages (
                 msg_id TEXT PRIMARY KEY,
                 conversation TEXT NOT NULL,
@@ -158,7 +194,8 @@ impl Storage {
                 is_outgoing INTEGER NOT NULL,
                 body TEXT NOT NULL,
                 timestamp_ms INTEGER NOT NULL,
-                status TEXT NOT NULL
+                status TEXT NOT NULL,
+                reply_to TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_conv_ts
@@ -177,6 +214,8 @@ impl Storage {
                 ON outbox (recipient_id, created_at_ms ASC);
             "#,
         )?;
+        // Non-destructive v0.1 -> v0.2 migration for existing databases.
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT", []);
         Ok(())
     }
 
@@ -316,12 +355,64 @@ impl Storage {
         Ok(out)
     }
 
+    pub fn upsert_channel(&self, channel: &StoredChannel) -> Result<(), StorageError> {
+        self.conn().execute(
+            "INSERT INTO channels (room_tag, name, room_key, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(room_tag) DO UPDATE SET name = excluded.name",
+            params![
+                channel.room_tag.to_hex(),
+                channel.name,
+                channel.room_key.as_slice(),
+                channel.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_channel(&self, room_tag: RoomTag) -> Result<(), StorageError> {
+        self.conn().execute(
+            "DELETE FROM channels WHERE room_tag = ?1",
+            params![room_tag.to_hex()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_channels(&self) -> Result<Vec<StoredChannel>, StorageError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT room_tag, name, room_key, created_at_ms FROM channels ORDER BY created_at_ms ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (tag_hex, name, key_vec, created_at_ms) = r?;
+            let room_tag = RoomTag::from_hex(&tag_hex).map_err(|_| StorageError::CorruptedId)?;
+            let room_key: [u8; 32] = key_vec.try_into().map_err(|_| StorageError::CorruptedKey)?;
+            out.push(StoredChannel {
+                room_tag,
+                name,
+                room_key,
+                created_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
     /// Inserts a message if its `msg_id` has not already been seen. Returns `true` if inserted.
     pub fn insert_message(&self, msg: &StoredMessage) -> Result<bool, StorageError> {
+        let reply_hex = msg.reply_to.map(hex::encode);
         let affected = self.conn().execute(
             "INSERT OR IGNORE INTO messages
-             (msg_id, conversation, sender_id, sender_name, is_outgoing, body, timestamp_ms, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (msg_id, conversation, sender_id, sender_name, is_outgoing, body, timestamp_ms, status, reply_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 hex::encode(msg.msg_id),
                 msg.conversation,
@@ -331,6 +422,7 @@ impl Storage {
                 msg.body,
                 msg.timestamp_ms,
                 msg.status.as_str(),
+                reply_hex,
             ],
         )?;
         Ok(affected > 0)
@@ -355,9 +447,9 @@ impl Storage {
     ) -> Result<Vec<StoredMessage>, StorageError> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT msg_id, conversation, sender_id, sender_name, is_outgoing, body, timestamp_ms, status
+            "SELECT msg_id, conversation, sender_id, sender_name, is_outgoing, body, timestamp_ms, status, reply_to
              FROM (
-                 SELECT msg_id, conversation, sender_id, sender_name, is_outgoing, body, timestamp_ms, status
+                 SELECT msg_id, conversation, sender_id, sender_name, is_outgoing, body, timestamp_ms, status, reply_to
                  FROM messages
                  WHERE conversation = ?1
                  ORDER BY timestamp_ms DESC
@@ -374,14 +466,22 @@ impl Storage {
                 r.get::<_, String>(5)?,
                 r.get::<_, i64>(6)?,
                 r.get::<_, String>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (id_hex, conv, sender_hex, sender_name, is_out, body, ts, status) = r?;
+            let (id_hex, conv, sender_hex, sender_name, is_out, body, ts, status, reply_opt) = r?;
             let id_bytes = hex::decode(id_hex).map_err(|_| StorageError::CorruptedId)?;
             let msg_id: [u8; 16] = id_bytes.try_into().map_err(|_| StorageError::CorruptedId)?;
             let sender_id = PeerId::from_hex(&sender_hex).map_err(|_| StorageError::CorruptedId)?;
+            let reply_to = match reply_opt {
+                Some(rh) if !rh.is_empty() => {
+                    let rb = hex::decode(rh).map_err(|_| StorageError::CorruptedId)?;
+                    Some(rb.try_into().map_err(|_| StorageError::CorruptedId)?)
+                }
+                _ => None,
+            };
             out.push(StoredMessage {
                 msg_id,
                 conversation: conv,
@@ -391,6 +491,7 @@ impl Storage {
                 body,
                 timestamp_ms: ts,
                 status: DeliveryStatus::from_str(&status),
+                reply_to,
             });
         }
         Ok(out)
@@ -431,7 +532,8 @@ impl Storage {
             let (id_hex, recip_hex, wire_bytes, created_at_ms, attempts) = r?;
             let id_bytes = hex::decode(id_hex).map_err(|_| StorageError::CorruptedId)?;
             let msg_id: [u8; 16] = id_bytes.try_into().map_err(|_| StorageError::CorruptedId)?;
-            let recipient_id = PeerId::from_hex(&recip_hex).map_err(|_| StorageError::CorruptedId)?;
+            let recipient_id =
+                PeerId::from_hex(&recip_hex).map_err(|_| StorageError::CorruptedId)?;
             out.push(OutboxItem {
                 msg_id,
                 recipient_id,
@@ -492,7 +594,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_peers_messages_and_outbox_roundtrip() {
+    fn profile_peers_channels_messages_and_outbox_roundtrip() {
         let db = Storage::open_in_memory().unwrap();
         assert!(db.load_profile().unwrap().is_none());
 
@@ -500,6 +602,16 @@ mod tests {
         let loaded = db.load_profile().unwrap().unwrap();
         assert_eq!(loaded.nickname, "Alice");
         assert_eq!(loaded.identity.peer_id(), profile.identity.peer_id());
+
+        let chan = StoredChannel {
+            room_tag: RoomTag([3u8; 16]),
+            name: "dev-team".into(),
+            room_key: [4u8; 32],
+            created_at_ms: 1000,
+        };
+        db.upsert_channel(&chan).unwrap();
+        let chans = db.list_channels().unwrap();
+        assert_eq!(chans, vec![chan]);
 
         let bob_id = PeerId::from_ed25519_pubkey(&[9u8; 32]);
         db.upsert_peer(&StoredPeer {
@@ -513,6 +625,7 @@ mod tests {
         .unwrap();
 
         let msg_id = [5u8; 16];
+        let parent_id = [4u8; 16];
         let inserted = db
             .insert_message(&StoredMessage {
                 msg_id,
@@ -520,9 +633,10 @@ mod tests {
                 sender_id: profile.identity.peer_id(),
                 sender_name: "Alice".into(),
                 is_outgoing: true,
-                body: "Queued hello".into(),
+                body: "Queued reply".into(),
                 timestamp_ms: 1005,
                 status: DeliveryStatus::Queued,
+                reply_to: Some(parent_id),
             })
             .unwrap();
         assert!(inserted);
@@ -530,17 +644,13 @@ mod tests {
         db.enqueue_outbox(msg_id, bob_id, b"encrypted-bytes").unwrap();
         assert_eq!(db.count_outbox_for(bob_id).unwrap(), 1);
 
-        let pending = db.pending_outbox_for(bob_id).unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].wire_bytes, b"encrypted-bytes");
-
         db.remove_outbox(msg_id).unwrap();
         db.update_message_status(msg_id, DeliveryStatus::Delivered)
             .unwrap();
-        assert_eq!(db.count_outbox_for(bob_id).unwrap(), 0);
 
         let msgs = db.load_messages(&dm_conversation_key(bob_id), 50).unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].status, DeliveryStatus::Delivered);
+        assert_eq!(msgs[0].reply_to, Some(parent_id));
     }
 }

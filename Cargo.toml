@@ -9,12 +9,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0"
+argon2 = "0.5"
 async-trait = "0.1"
 bytes = "1.9"
 chacha20poly1305 = "0.10"
